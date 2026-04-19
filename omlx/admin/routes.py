@@ -3118,6 +3118,14 @@ def _build_active_models_data() -> dict:
                     if sched is not None:
                         waiting_requests = len(getattr(sched, "waiting", []))
 
+        # Image engine: read progress from ImageProgressTracker
+        image_progress = []
+        if model_info.get("engine_type") == "image":
+            from ..image_progress import get_image_progress_tracker
+            img_tracker = get_image_progress_tracker()
+            image_progress = img_tracker.get_model_progress(model_id)
+            active_requests = len(image_progress)
+
         prefilling = tracker.get_model_progress(model_id)
         prefilling_ids = {p["request_id"] for p in prefilling}
 
@@ -3139,6 +3147,7 @@ def _build_active_models_data() -> dict:
             "waiting_requests": waiting_requests,
             "prefilling": prefilling,
             "generating": generating,
+            "image_progress": image_progress,
         })
 
         total_active += active_requests
