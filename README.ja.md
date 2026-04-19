@@ -76,6 +76,7 @@ git clone https://github.com/jundot/omlx.git
 cd omlx
 pip install -e .          # コアのみ
 pip install -e ".[mcp]"   # MCP（Model Context Protocol）サポート付き
+pip install -e ".[image]" # 画像生成サポート付き（mfluxが必要）
 ```
 
 Python 3.10+とApple Silicon（M1/M2/M3/M4）が必要です。
@@ -118,7 +119,7 @@ brew services info omlx     # ステータス確認
 
 ## 機能
 
-Apple SiliconでテキストLLM、ビジョン言語モデル（VLM）、OCRモデル、エンベディング、リランカーをサポートします。
+Apple SiliconでテキストLLM、ビジョン言語モデル（VLM）、OCRモデル、エンベディング、リランカー、画像生成モデルをサポートします。
 
 ### 管理画面
 
@@ -131,6 +132,10 @@ Apple SiliconでテキストLLM、ビジョン言語モデル（VLM）、OCRモ�
 ### ビジョン言語モデル
 
 テキストLLMと同じ連続バッチング・階層型KVキャッシュスタックでVLMを実行します。マルチ画像チャット、base64/URL/ファイル画像入力、ビジョンコンテキストを活用したツール呼び出しをサポートします。OCRモデル（DeepSeek-OCR、DOTS-OCR、GLM-OCR）は最適化されたプロンプトで自動検出されます。
+
+### 画像生成
+
+mfluxによる拡散モデルでテキストプロンプトから画像を生成（Text-to-Image）または既存の画像を変換（Image-to-Image）します。FLUX.1/FLUX.2、Z-Image、FIBO、SeedVR2、Qwen Imageモデルをサポートし、OpenAI互換の`/v1/images/generations` APIを提供します。
 
 ### 階層型KVキャッシュ（ホット+コールド）
 
@@ -216,6 +221,7 @@ OpenAIとAnthropic APIのドロップイン代替です。ストリーミング�
 | `POST /v1/messages` | Anthropic Messages API |
 | `POST /v1/embeddings` | テキストエンベディング |
 | `POST /v1/rerank` | ドキュメントリランキング |
+| `POST /v1/images/generations` | 画像生成（T2I & I2I） |
 | `GET /v1/models` | 利用可能なモデル一覧 |
 
 ### ツール呼び出し＆構造化出力
@@ -257,6 +263,7 @@ mlx-lmで利用可能なすべての関数呼び出し形式、JSONスキーマ�
 | OCR | DeepSeek-OCR、DOTS-OCR、GLM-OCR |
 | エンベディング | BERT、BGE-M3、ModernBERT |
 | リランカー | ModernBERT、XLM-RoBERTa |
+| 画像 | FLUX.1/FLUX.2、Z-Image、FIBO、SeedVR2、Qwen Image（[mflux](https://github.com/mflux-ai/mflux)経由） |
 
 ## CLI 設定
 
