@@ -2,10 +2,13 @@
 """
 DFlash engine for block diffusion speculative decoding.
 
-This engine wraps dflash-mlx to provide 3-4x faster decoding on Apple Silicon.
-For short/medium contexts it uses speculative decoding; for long contexts
-(>DFLASH_MAX_CTX) it evicts dflash models and switches to omlx's BatchedEngine
-or VLMBatchedEngine which have paged cache, SSD cache, and continuous batching.
+For prompts within max_dflash_ctx tokens, uses block diffusion speculative
+decoding for 3-4x faster generation. For longer prompts, delegates to a fallback
+engine (BatchedEngine or VLMBatchedEngine) that provides paged cache, SSD cache,
+and continuous batching.
+
+The target model is loaded once and shared across both dflash and batched modes,
+avoiding model reload overhead when switching between them.
 """
 
 import asyncio
@@ -13,6 +16,7 @@ import copy
 import gc
 import logging
 import os
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -21,21 +25,102 @@ import mlx.core as mx
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
 from .base import BaseEngine, GenerationOutput
+from dflash_mlx.runtime import _ExactSmallProjPad, _target_text_model
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_DFLASH_CTX = 4096
 
+# Lock for toggling dflash hooks on the shared model.
+_dflash_toggle_lock = threading.Lock()
+
+# Reference count of active DFlash requests. Used to prevent disabling hooks
+# while a DFlash generation is in-flight on the shared model.
+_dflash_active_count = 0
+_dflash_active_lock = threading.Lock()
+_dflash_active_cond = threading.Condition(_dflash_active_lock)
+
+
+def _get_text_model(model: Any) -> Any:
+    """Get the inner text model from a wrapped target model."""
+    return _target_text_model(model)
+
+def _enable_dflash_hooks(model: Any) -> None:
+    """Re-enable dflash-mlx hooks on all layers of the model.
+
+    Sets _dflash_split_sdpa_enabled = True on self_attn layers so that the
+    split_call wrapper runs its custom attention path instead of falling
+    through to original_call. Also re-wraps _ExactSmallProjPad on linear_attn
+    layers if they were unwrapped by a previous fallback request.
+
+    Call this before any DFlash speculative decoding request.
+    """
+    text_model = _get_text_model(model)
+    for layer in text_model.layers:
+        if hasattr(layer, "self_attn"):
+            layer.self_attn._dflash_split_sdpa_enabled = True
+        if hasattr(layer, "linear_attn"):
+            linear = layer.linear_attn
+            for attr_name in ("in_proj_b", "in_proj_a"):
+                proj = getattr(linear, attr_name, None)
+                if proj is not None and type(proj).__name__ != "_ExactSmallProjPad":
+                    # Was unwrapped by _disable_dflash_hooks — re-wrap it
+                    setattr(linear, attr_name, _ExactSmallProjPad(proj))
+
+    text_model._dflash_speculative_hooks_installed = True
+
+def _disable_dflash_hooks(model: Any) -> None:
+    """Disable dflash-mlx hooks on all layers of the model.
+
+    Sets _dflash_split_sdpa_enabled = False on self_attn layers so that the
+    split_call wrapper falls through to original_call. Also unwraps
+    _ExactSmallProjPad on linear_attn layers.
+
+    Call this before passing the model to BatchedEngine for the fallback path.
+    """
+    text_model = _get_text_model(model)
+    for layer in text_model.layers:
+        if hasattr(layer, "self_attn"):
+            layer.self_attn._dflash_split_sdpa_enabled = False
+        if hasattr(layer, "linear_attn"):
+            linear = layer.linear_attn
+            for attr_name in ("in_proj_b", "in_proj_a"):
+                proj = getattr(linear, attr_name, None)
+                if proj is not None and type(proj).__name__ == "_ExactSmallProjPad":
+                    setattr(linear, attr_name, proj.linear)
+
+    text_model._dflash_speculative_hooks_installed = False
+
+def _enter_dflash_request() -> None:
+    """
+    Acquire a DFlash request slot. Blocks until no in-flight DFlash requests.
+    Ensures there are not DFlash and non-DFlash requests being served at the same time.
+    """
+    global _dflash_active_count
+    with _dflash_active_cond:
+        while _dflash_active_count > 0:
+            logger.debug("DFlash: waiting for in-flight requests to complete...")
+            _dflash_active_cond.wait(timeout=30)
+        _dflash_active_count += 1
+
+def _exit_dflash_request() -> None:
+    """Release a DFlash request slot and wake any waiting fallback engine."""
+    global _dflash_active_count
+    with _dflash_active_cond:
+        _dflash_active_count -= 1
+        _dflash_active_cond.notify_all()
 
 class DFlashEngine(BaseEngine):
     """
-    DFlash speculative decoding engine with automatic fallback.
+    DFlash speculative decoding engine with per-request mode switching.
 
     For prompts within max_dflash_ctx tokens, uses block diffusion speculative
-    decoding for 3-4x faster generation. For longer prompts, evicts dflash
-    models from memory and delegates to a fallback engine (BatchedEngine or
-    VLMBatchedEngine) that provides paged cache, SSD cache, and continuous
-    batching.
+    decoding for 3-4x faster generation. For longer prompts, delegates to a fallback
+    engine (BatchedEngine or VLMBatchedEngine) that provides paged cache, SSD cache,
+    and continuous batching.
+
+    The target model is loaded once and shared across both dflash and batched modes,
+    avoiding model reload overhead when switching between them.
     """
 
     def __init__(
@@ -62,12 +147,9 @@ class DFlashEngine(BaseEngine):
         self._active_request = False
         self._model_type_str = None
         self._fallback_engine: BaseEngine | None = None
-        self._in_fallback_mode = False
-
-        raw = os.environ.get("DFLASH_MAX_CTX", str(DEFAULT_MAX_DFLASH_CTX)).strip()
-        try:
-            self._max_dflash_ctx = max(1, int(raw))
-        except ValueError:
+        if self._model_settings is not None and self._model_settings.dflash_max_ctx is not None:
+            self._max_dflash_ctx = max(1024, self._model_settings.dflash_max_ctx)
+        else:
             self._max_dflash_ctx = DEFAULT_MAX_DFLASH_CTX
 
     @property
@@ -103,6 +185,12 @@ class DFlashEngine(BaseEngine):
         result = await loop.run_in_executor(get_mlx_executor(), _load_models)
         self._target_model, self._tokenizer_obj, target_meta, self._draft_model = result
 
+        from ..utils.model_loading import apply_post_load_transforms
+
+        self._target_model = apply_post_load_transforms(
+            self._target_model, self._model_settings
+        )
+
         # Deep-copy tokenizer for executor-thread usage (dflash generation).
         # The original self._tokenizer_obj stays for event-loop operations
         # (encode, apply_chat_template, count_chat_tokens).
@@ -117,7 +205,6 @@ class DFlashEngine(BaseEngine):
             self._model_type_str = config.model_type
 
         self._loaded = True
-        self._in_fallback_mode = False
         logger.info(
             f"DFlashEngine loaded: target={self._model_name}, "
             f"draft={self._draft_model_path}, "
@@ -125,51 +212,36 @@ class DFlashEngine(BaseEngine):
             f"fallback={self._fallback_engine_type}"
         )
 
-    async def _evict_dflash_and_start_fallback(self) -> None:
-        """Evict dflash models from memory, verify release, then start fallback engine."""
-        from ..engine_core import get_mlx_executor
+    async def _init_fallback_engine(self) -> None:
+        """Create and start fallback engine sharing target model (no eviction).
 
-        loop = asyncio.get_running_loop()
-        pre_active = mx.get_active_memory()
+        Before passing the model to BatchedEngine, disable dflash-mlx hooks
+        that wrap self_attn/linear_attn.__call__ at the class level. These hooks
+        add Python overhead and run a less-optimized attention path even during
+        prefill, which can cause a ~25% throughput regression on the fallback path.
 
-        # Release dflash model references
-        self._target_model = None
-        self._draft_model = None
-        self._executor_tokenizer = None
+        Waits for any in-flight DFlash requests to complete before disabling hooks,
+        ensuring no concurrent DFlash + batched execution on the shared model.
+        """
+        shared_model = self._target_model
 
-        # Force memory reclaim with settle barrier
-        gc.collect()
-        await loop.run_in_executor(
-            get_mlx_executor(),
-            lambda: (mx.synchronize(), mx.clear_cache()),
-        )
+        # Wait for all in-flight DFlash requests to finish before disabling hooks.
+        _enter_dflash_request()  # ensures count is 0 when we proceed
+        _exit_dflash_request()   # release our dummy slot
 
-        # Poll for actual memory release (same pattern as engine_pool._unload_engine)
-        for settle_round in range(10):
-            active_now = mx.get_active_memory()
-            freed = pre_active - active_now
-            if freed > 0:
-                logger.info(
-                    f"DFlash models evicted: freed={freed / 1024**3:.2f}GB "
-                    f"(round {settle_round + 1})"
-                )
-                break
-            await asyncio.sleep(0.5)
-            gc.collect()
-            await loop.run_in_executor(
-                get_mlx_executor(),
-                lambda: (mx.synchronize(), mx.clear_cache()),
-            )
-        else:
-            logger.warning("DFlash model eviction: memory settle timed out")
+        with _dflash_toggle_lock:
+            _disable_dflash_hooks(shared_model)
 
-        # Start fallback engine
+        shared_tokenizer = self._tokenizer_obj
+
         if self._fallback_engine_type == "vlm":
             from .vlm import VLMBatchedEngine
             self._fallback_engine = VLMBatchedEngine(
                 model_name=self._model_name,
                 scheduler_config=self._scheduler_config,
                 model_settings=self._model_settings,
+                model=shared_model,
+                tokenizer=shared_tokenizer,
             )
         else:
             from .batched import BatchedEngine
@@ -177,9 +249,10 @@ class DFlashEngine(BaseEngine):
                 model_name=self._model_name,
                 scheduler_config=self._scheduler_config,
                 model_settings=self._model_settings,
+                model=shared_model,
+                tokenizer=shared_tokenizer,
             )
         await self._fallback_engine.start()
-        self._in_fallback_mode = True
         logger.info(
             f"DFlash fallback engine started: {self._fallback_engine_type}"
         )
@@ -192,8 +265,6 @@ class DFlashEngine(BaseEngine):
         self._draft_model = None
         self._tokenizer_obj = None
         self._executor_tokenizer = None
-        self._in_fallback_mode = False
-        self._loaded = False
         logger.info("DFlashEngine stopped")
 
     def _apply_chat_template(
@@ -242,9 +313,6 @@ class DFlashEngine(BaseEngine):
             messages, template_tools, chat_template_kwargs=chat_template_kwargs
         )
         return len(self._tokenizer_obj.encode(prompt))
-
-    def _should_fallback(self, prompt_tokens: list[int]) -> bool:
-        return len(prompt_tokens) >= self._max_dflash_ctx
 
     def _run_generate_streaming(
         self,
@@ -345,14 +413,16 @@ class DFlashEngine(BaseEngine):
 
         prompt_tokens = self._tokenizer_obj.encode(prompt)
 
-        # Fallback: evict dflash models, start LLM/VLM engine
-        if self._should_fallback(prompt_tokens):
-            if not self._in_fallback_mode:
+        # Determine if we should use batched mode
+        use_batched = len(prompt_tokens) >= self._max_dflash_ctx
+
+        if use_batched:
+            if self._fallback_engine is None:
                 logger.info(
-                    f"DFlash context fallback: {len(prompt_tokens)} >= {self._max_dflash_ctx}, "
-                    f"evicting dflash models and switching to {self._fallback_engine_type} engine"
+                    f"Switching to batched mode: prompt={len(prompt_tokens)} tokens "
+                    f"(exceeds max_dflash_ctx={self._max_dflash_ctx})"
                 )
-                await self._evict_dflash_and_start_fallback()
+                await self._init_fallback_engine()
             return await self._fallback_engine.generate(
                 prompt=prompt, max_tokens=max_tokens, temperature=temperature,
                 top_p=top_p, top_k=top_k, min_p=min_p,
@@ -360,48 +430,47 @@ class DFlashEngine(BaseEngine):
                 presence_penalty=presence_penalty, stop=stop, **kwargs,
             )
 
-        # Already in fallback mode but short context came in.
-        # Stay in fallback mode (reloading dflash models is expensive).
-        if self._in_fallback_mode:
-            return await self._fallback_engine.generate(
-                prompt=prompt, max_tokens=max_tokens, temperature=temperature,
-                top_p=top_p, top_k=top_k, min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                presence_penalty=presence_penalty, stop=stop, **kwargs,
+        # Re-enable dflash hooks before speculative decoding path.
+        # After a long-context fallback request, hooks may have been disabled.
+        _enter_dflash_request()
+        try:
+            with _dflash_toggle_lock:
+                _enable_dflash_hooks(self._target_model)
+
+            from ..engine_core import get_mlx_executor
+            from dflash_mlx.generate import get_stop_token_ids
+            from dflash_mlx.runtime import generate_dflash_once
+
+            loop = asyncio.get_running_loop()
+            stop_ids = get_stop_token_ids(self._tokenizer_obj)
+
+            def _run():
+                return generate_dflash_once(
+                    target_model=self._target_model,
+                    tokenizer=self._executor_tokenizer,
+                    draft_model=self._draft_model,
+                    prompt="",
+                    max_new_tokens=max_tokens,
+                    stop_token_ids=stop_ids,
+                    prompt_tokens_override=prompt_tokens,
+                    temperature=temperature,
+                )
+
+            summary = await loop.run_in_executor(get_mlx_executor(), _run)
+
+            generated = summary.get("generated_token_ids", [])
+            text = self._tokenizer_obj.decode(generated, skip_special_tokens=True)
+            text = clean_special_tokens(text)
+
+            return GenerationOutput(
+                text=text,
+                tokens=generated,
+                prompt_tokens=summary.get("prompt_token_count", len(prompt_tokens)),
+                completion_tokens=summary.get("generation_tokens", len(generated)),
+                finish_reason="stop",
             )
-
-        from ..engine_core import get_mlx_executor
-        from dflash_mlx.generate import get_stop_token_ids
-        from dflash_mlx.runtime import generate_dflash_once
-
-        loop = asyncio.get_running_loop()
-        stop_ids = get_stop_token_ids(self._tokenizer_obj)
-
-        def _run():
-            return generate_dflash_once(
-                target_model=self._target_model,
-                tokenizer=self._executor_tokenizer,
-                draft_model=self._draft_model,
-                prompt="",
-                max_new_tokens=max_tokens,
-                stop_token_ids=stop_ids,
-                prompt_tokens_override=prompt_tokens,
-                temperature=temperature,
-            )
-
-        summary = await loop.run_in_executor(get_mlx_executor(), _run)
-
-        generated = summary.get("generated_token_ids", [])
-        text = self._tokenizer_obj.decode(generated, skip_special_tokens=True)
-        text = clean_special_tokens(text)
-
-        return GenerationOutput(
-            text=text,
-            tokens=generated,
-            prompt_tokens=summary.get("prompt_token_count", len(prompt_tokens)),
-            completion_tokens=summary.get("generation_tokens", len(generated)),
-            finish_reason="stop",
-        )
+        finally:
+            _exit_dflash_request()
 
     async def stream_generate(
         self,
@@ -421,14 +490,16 @@ class DFlashEngine(BaseEngine):
 
         prompt_tokens = self._tokenizer_obj.encode(prompt)
 
-        # Fallback: evict dflash models, start LLM/VLM engine
-        if self._should_fallback(prompt_tokens):
-            if not self._in_fallback_mode:
+        # Determine if we should use batched mode
+        use_batched = len(prompt_tokens) >= self._max_dflash_ctx
+
+        if use_batched:
+            if self._fallback_engine is None:
                 logger.info(
-                    f"DFlash context fallback: {len(prompt_tokens)} >= {self._max_dflash_ctx}, "
-                    f"evicting dflash models and switching to {self._fallback_engine_type} engine"
+                    f"Switching to batched mode: prompt={len(prompt_tokens)} tokens "
+                    f"(exceeds max_dflash_ctx={self._max_dflash_ctx})"
                 )
-                await self._evict_dflash_and_start_fallback()
+                await self._init_fallback_engine()
             async for output in self._fallback_engine.stream_generate(
                 prompt=prompt, max_tokens=max_tokens, temperature=temperature,
                 top_p=top_p, top_k=top_k, min_p=min_p,
@@ -438,59 +509,56 @@ class DFlashEngine(BaseEngine):
                 yield output
             return
 
-        # Already in fallback mode — stay there
-        if self._in_fallback_mode:
-            async for output in self._fallback_engine.stream_generate(
-                prompt=prompt, max_tokens=max_tokens, temperature=temperature,
-                top_p=top_p, top_k=top_k, min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                presence_penalty=presence_penalty, stop=stop, **kwargs,
-            ):
-                yield output
-            return
+        # Re-enable dflash hooks before speculative decoding path.
+        _enter_dflash_request()
+        try:
+            with _dflash_toggle_lock:
+                _enable_dflash_hooks(self._target_model)
 
-        prompt_len = len(prompt_tokens)
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
+            prompt_len = len(prompt_tokens)
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
 
-        from ..engine_core import get_mlx_executor
-        loop.run_in_executor(
-            get_mlx_executor(),
-            self._run_generate_streaming,
-            prompt_tokens,
-            max_tokens,
-            temperature,
-            queue,
-            loop,
-        )
-
-        total_text = ""
-        total_completion = 0
-
-        while True:
-            new_text, new_tokens, finished, metrics = await queue.get()
-
-            total_text += new_text
-            total_completion += len(new_tokens)
-
-            finish_reason = None
-            if finished:
-                finish_reason = "stop"
-                if metrics and metrics.get("error"):
-                    finish_reason = "error"
-
-            yield GenerationOutput(
-                text=total_text,
-                new_text=new_text,
-                tokens=new_tokens,
-                prompt_tokens=prompt_len,
-                completion_tokens=total_completion,
-                finished=finished,
-                finish_reason=finish_reason,
+            from ..engine_core import get_mlx_executor
+            loop.run_in_executor(
+                get_mlx_executor(),
+                self._run_generate_streaming,
+                prompt_tokens,
+                max_tokens,
+                temperature,
+                queue,
+                loop,
             )
 
-            if finished:
-                break
+            total_text = ""
+            total_completion = 0
+
+            while True:
+                new_text, new_tokens, finished, metrics = await queue.get()
+
+                total_text += new_text
+                total_completion += len(new_tokens)
+
+                finish_reason = None
+                if finished:
+                    finish_reason = "stop"
+                    if metrics and metrics.get("error"):
+                        finish_reason = "error"
+
+                yield GenerationOutput(
+                    text=total_text,
+                    new_text=new_text,
+                    tokens=new_tokens,
+                    prompt_tokens=prompt_len,
+                    completion_tokens=total_completion,
+                    finished=finished,
+                    finish_reason=finish_reason,
+                )
+
+                if finished:
+                    break
+        finally:
+            _exit_dflash_request()
 
     async def chat(
         self,
@@ -563,11 +631,10 @@ class DFlashEngine(BaseEngine):
             "draft_model": self._draft_model_path,
             "max_dflash_ctx": self._max_dflash_ctx,
             "fallback_engine_type": self._fallback_engine_type,
-            "in_fallback_mode": self._in_fallback_mode,
             "loaded": self._loaded,
         }
 
     def get_cache_stats(self) -> dict[str, Any] | None:
-        if self._fallback_engine is not None:
-            return self._fallback_engine.get_cache_stats()
+        # The DFlashEngine doesn't use paged KV cache / SSD tiering, so this is a stub.
+        # The "fallback" BatchedEngine reports it's own cache stats separately.
         return None

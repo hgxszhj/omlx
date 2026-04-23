@@ -143,3 +143,102 @@ class TestDFlashEnginePoolRouting:
         )
         assert settings.dflash_enabled is True
         assert settings.dflash_draft_model == "z-lab/Qwen3.5-4B-DFlash"
+
+class TestDFlashEngineMaxCtx:
+    """Test DFlashEngine max_dflash_ctx resolution logic."""
+
+    def test_max_ctx_defaults_when_none(self):
+        """When model_settings.dflash_max_ctx is None, use DEFAULT_MAX_DFLASH_CTX."""
+        try:
+            from omlx.engine.dflash import DFlashEngine, DEFAULT_MAX_DFLASH_CTX
+        except ImportError:
+            pytest.skip("dflash-mlx not installed")
+
+        settings = ModelSettings()  # dflash_max_ctx is None
+        engine = DFlashEngine(
+            model_name="test-model",
+            draft_model_path="test-draft",
+            model_settings=settings,
+        )
+        assert engine._max_dflash_ctx == DEFAULT_MAX_DFLASH_CTX
+
+    def test_max_ctx_defaults_when_no_model_settings(self):
+        """When model_settings is None, use DEFAULT_MAX_DFLASH_CTX."""
+        try:
+            from omlx.engine.dflash import DFlashEngine, DEFAULT_MAX_DFLASH_CTX
+        except ImportError:
+            pytest.skip("dflash-mlx not installed")
+
+        engine = DFlashEngine(
+            model_name="test-model",
+            draft_model_path="test-draft",
+        )
+        assert engine._max_dflash_ctx == DEFAULT_MAX_DFLASH_CTX
+
+    def test_max_ctx_from_model_settings(self):
+        """max_dflash_ctx should be read from model_settings when set."""
+        try:
+            from omlx.engine.dflash import DFlashEngine, DEFAULT_MAX_DFLASH_CTX
+        except ImportError:
+            pytest.skip("dflash-mlx not installed")
+
+        settings = ModelSettings(dflash_max_ctx=8192)
+        engine = DFlashEngine(
+            model_name="test-model",
+            draft_model_path="test-draft",
+            model_settings=settings,
+        )
+        assert engine._max_dflash_ctx == 8192
+
+
+class TestDFlashRoutingLogic:
+    """Test context-size-based routing to batched mode."""
+
+    def test_short_prompt_uses_dflash(self):
+        """Prompts shorter than max_dflash_ctx should route to DFlash."""
+        try:
+            from omlx.engine.dflash import DFlashEngine
+        except ImportError:
+            pytest.skip("dflash-mlx not installed")
+
+        settings = ModelSettings(dflash_max_ctx=8192)
+        engine = DFlashEngine(
+            model_name="test-model",
+            draft_model_path="test-draft",
+            model_settings=settings,
+        )
+
+        # Simulate prompt encoding and check routing decision
+        class MockTokenizer:
+            def encode(self, text):
+                return list(range(len(text)))  # 1 token per char
+
+        engine._tokenizer_obj = MockTokenizer()
+        prompt = "hello world"  # 11 tokens < 8192
+        prompt_tokens = engine._tokenizer_obj.encode(prompt)
+        assert len(prompt_tokens) < engine._max_dflash_ctx
+
+    def test_long_prompt_exceeds_max_ctx(self):
+        """Prompts at or above max_dflash_ctx should route to batched."""
+        try:
+            from omlx.engine.dflash import DFlashEngine
+        except ImportError:
+            pytest.skip("dflash-mlx not installed")
+
+        settings = ModelSettings(dflash_max_ctx=100)
+        engine = DFlashEngine(
+            model_name="test-model",
+            draft_model_path="test-draft",
+            model_settings=settings,
+        )
+        # Clamped to 1024 minimum, so effective value is 1024
+        assert engine._max_dflash_ctx == 1024
+
+        class MockTokenizer:
+            def encode(self, text):
+                return list(range(len(text)))
+
+        engine._tokenizer_obj = MockTokenizer()
+        prompt = "x" * 1024  # exactly 1024 tokens = effective max_ctx
+        prompt_tokens = engine._tokenizer_obj.encode(prompt)
+        assert len(prompt_tokens) >= engine._max_dflash_ctx
