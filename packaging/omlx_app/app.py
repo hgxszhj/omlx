@@ -9,6 +9,7 @@ import os
 import platform
 import plistlib
 import subprocess
+import threading
 import time
 import webbrowser
 from datetime import datetime
@@ -18,8 +19,6 @@ from typing import Optional
 
 import objc
 import requests
-
-from omlx._version import __version__
 from AppKit import (
     NSAlert,
     NSAlertFirstButtonReturn,
@@ -57,11 +56,18 @@ from Foundation import (
     NSMutableAttributedString,
     NSObject,
     NSRunLoop,
-    NSRunLoopCommonModes,
     NSTimer,
     NSURL,
 )
+from packaging.version import InvalidVersion, Version
 
+try:
+    from Foundation import NSRunLoopCommonModes
+except ImportError:
+    # Headless test stubs do not provide this constant; the real app runtime does.
+    NSRunLoopCommonModes = "NSRunLoopCommonModes"
+
+from . import __version__
 from .config import ServerConfig
 from .server_manager import PortConflict, ServerManager, ServerStatus
 
@@ -109,13 +115,17 @@ class OMLXAppDelegate(NSObject):
         self.health_timer = None
         self.welcome_controller = None
         self.preferences_controller = None
-        self._cached_stats: Optional[dict] = None
-        self._cached_alltime_stats: Optional[dict] = None
+        self._cached_stats: dict | None = None
+        self._cached_alltime_stats: dict | None = None
         self._last_stats_fetch: float = 0
-        self._admin_session: Optional[requests.Session] = None
-        self._icon_outline: Optional[NSImage] = None
-        self._icon_filled: Optional[NSImage] = None
-        self._update_info: Optional[dict] = None
+        self._last_stats_refresh_started_at: float = 0
+        self._stats_refresh_in_flight: bool = False
+        self._stats_refresh_token: int = 0
+        self._last_health_status: ServerStatus | None = None
+        self._admin_session: requests.Session | None = None
+        self._icon_outline: NSImage | None = None
+        self._icon_filled: NSImage | None = None
+        self._update_info: dict | None = None
         self._last_update_check: float = 0
         self._updater = None  # AppUpdater instance during download
         self._update_progress_text = ""  # Current download progress text
@@ -178,6 +188,11 @@ class OMLXAppDelegate(NSObject):
 
         # Build menu
         self._build_menu()
+
+        # React to actual server status transitions instead of waiting for the
+        # next menubar timer sample. This closes fast flap windows where a
+        # crash/restart can happen entirely between UI ticks.
+        self.server_manager.set_status_callback(self._on_server_status_changed)
 
         # Start health check timer
         self.health_timer = (
@@ -906,14 +921,12 @@ class OMLXAppDelegate(NSObject):
             if (res / "navbar-logo-dark.svg").exists():
                 return res
         # Development fallback: omlx/admin/static/
-        dev_path = (
-            Path(__file__).parent.parent.parent / "omlx" / "admin" / "static"
-        )
+        dev_path = Path(__file__).parent.parent.parent / "omlx" / "admin" / "static"
         if dev_path.exists():
             return dev_path
         return Path(__file__).parent
 
-    def _load_menubar_icon(self, svg_name: str) -> Optional[NSImage]:
+    def _load_menubar_icon(self, svg_name: str) -> NSImage | None:
         """Load an SVG file as a template image for the menubar.
 
         Template images automatically adapt to menubar background:
@@ -1021,14 +1034,13 @@ class OMLXAppDelegate(NSObject):
             self._update_info = None
 
     def _is_newer_version(self, latest: str, current: str) -> bool:
-        """PEP 440 version comparison. Ignores pre-release versions."""
+        """Compare release versions using packaging's PEP 440 parser."""
         try:
-            from packaging.version import Version
-
-            latest_ver = Version(latest)
-            return latest_ver > Version(current) and not latest_ver.is_prerelease
-        except Exception:
+            latest_version = Version(latest.strip().lstrip("vV"))
+            current_version = Version(current.strip().lstrip("vV"))
+        except InvalidVersion:
             return False
+        return latest_version > current_version and not latest_version.is_prerelease
 
     def openUpdate_(self, sender):
         """Show confirmation dialog and start auto-update."""
@@ -1043,9 +1055,7 @@ class OMLXAppDelegate(NSObject):
         from AppKit import NSAlert, NSAlertFirstButtonReturn
 
         alert = NSAlert.alloc().init()
-        alert.setMessageText_(
-            f"Update to oMLX {self._update_info['version']}?"
-        )
+        alert.setMessageText_(f"Update to oMLX {self._update_info['version']}?")
 
         notes = self._update_info.get("notes", "")
         if len(notes) > 500:
@@ -1133,8 +1143,7 @@ class OMLXAppDelegate(NSObject):
         alert = NSAlert.alloc().init()
         alert.setMessageText_("Update Failed")
         alert.setInformativeText_(
-            f"{message}\n\n"
-            "Would you like to download the update manually?"
+            f"{message}\n\nWould you like to download the update manually?"
         )
         alert.addButtonWithTitle_("Open GitHub")
         alert.addButtonWithTitle_("Cancel")
@@ -1183,14 +1192,14 @@ class OMLXAppDelegate(NSObject):
 
     # --- Menu building ---
 
-    def _create_menu_icon(self, sf_symbol: str) -> Optional[NSImage]:
+    def _create_menu_icon(self, sf_symbol: str) -> NSImage | None:
         """Create a menu item icon from SF Symbol (macOS 11+).
 
         Returns a template image that automatically adapts to menu theme.
         """
         try:
             # macOS 11+ SF Symbols support
-            if hasattr(NSImage, 'imageWithSystemSymbolName_accessibilityDescription_'):
+            if hasattr(NSImage, "imageWithSystemSymbolName_accessibilityDescription_"):
                 icon = NSImage.imageWithSystemSymbolName_accessibilityDescription_(
                     sf_symbol, None
                 )
@@ -1386,16 +1395,12 @@ class OMLXAppDelegate(NSObject):
                 update_text = f"⬇️ {progress}"
                 update_action = None
             else:
-                update_text = (
-                    f"🔔 Update Available ({self._update_info['version']})"
-                )
+                update_text = f"🔔 Update Available ({self._update_info['version']})"
                 update_action = "openUpdate:"
 
-            attributed_update = (
-                NSAttributedString.alloc().initWithString_attributes_(
-                    update_text,
-                    {NSForegroundColorAttributeName: NSColor.systemGreenColor()},
-                )
+            attributed_update = NSAttributedString.alloc().initWithString_attributes_(
+                update_text,
+                {NSForegroundColorAttributeName: NSColor.systemGreenColor()},
             )
             update_item = NSMenuItem.alloc().init()
             update_item.setAttributedTitle_(attributed_update)
@@ -1627,7 +1632,11 @@ class OMLXAppDelegate(NSObject):
     def _update_status_display(self):
         """Update the menubar icon and rebuild menu."""
         self._update_menubar_icon()
-        self._build_menu()
+        menu_is_open = getattr(self, "_menu_is_open", False)
+        if menu_is_open and self._status_header_item is not None:
+            self._refresh_menu_in_place()
+        else:
+            self._build_menu()
 
     def _refresh_menu_in_place(self):
         """Update key menu items in-place without replacing the NSMenu object.
@@ -1690,30 +1699,84 @@ class OMLXAppDelegate(NSObject):
     def menuDidClose_(self, menu):
         """Track that the menu is no longer visible."""
         self._menu_is_open = False
+        # Apply any deferred full rebuilds after the live menu stops tracking.
+        self._build_menu()
+
+    def _close_admin_session(self):
+        """Close the cached admin session if present."""
+        session = self._admin_session
+        self._admin_session = None
+        self._close_session(session)
+
+    def _close_session(self, session):
+        """Close a requests session if present."""
+        if session is None:
+            return
+        try:
+            session.close()
+        except Exception as e:
+            logger.debug(f"Failed closing session: {e}")
+
+    def _invalidate_stats_refresh_generation(self):
+        """Discard refresh results and timing state from an old server generation.
+
+        The in-flight worker (if any) still holds the old session reference.
+        It will be closed by the stale-token rejection in the completion handler
+        when the worker finishes, so we do not close it eagerly here.
+        """
+        self._stats_refresh_token += 1
+        self._last_stats_fetch = 0
+        self._last_stats_refresh_started_at = 0
+        self._stats_refresh_in_flight = False
+        self._cached_stats = None
+        self._cached_alltime_stats = None
+        self._admin_session = None
+
+    def _on_server_status_changed(self, status):
+        """Marshal background server status changes onto the main thread."""
+        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+            "serverStatusChangedOnMain:", status, False
+        )
+
+    def serverStatusChangedOnMain_(self, status):
+        """Main-thread handling for immediate status transition updates."""
+        previous_status = getattr(self, "_last_health_status", None)
+        if previous_status == ServerStatus.RUNNING and status != ServerStatus.RUNNING:
+            self._invalidate_stats_refresh_generation()
+        self._last_health_status = status
+        self._update_status_display()
 
     # --- Stats fetching ---
 
-    def _fetch_stats(self):
-        """Fetch serving stats from the admin API.
+    @staticmethod
+    def _fetch_stats_snapshot(
+        api_key: str | None,
+        base_url: str,
+        session: requests.Session | None = None,
+    ) -> tuple[dict | None, dict | None, requests.Session | None]:
+        """Fetch serving stats from the admin API and return a snapshot.
 
-        Reuses a persistent session to avoid re-login on every poll cycle.
+        This is a staticmethod so the background worker never touches ``self``.
+        The caller snapshots the api_key, base_url, and session before dispatch;
+        the worker operates only on those copies.
+
         Only calls /admin/api/login when the session cookie is missing or
         expired (server returns 401).
         """
-        try:
-            api_key = self.config.get_server_api_key()
-            base_url = f"http://127.0.0.1:{self.config.port}"
-
-            if not api_key:
-                self._cached_stats = None
-                self._cached_alltime_stats = None
+        def _close(s):
+            if s is None:
                 return
+            try:
+                s.close()
+            except Exception:
+                pass
 
-            if self._admin_session is None:
-                self._admin_session = requests.Session()
-                self._admin_session.trust_env = False
+        try:
+            if not api_key:
+                return None, None, None
 
-            session = self._admin_session
+            if session is None:
+                session = requests.Session()
 
             # Try fetching stats directly (session cookie may still be valid)
             stats_resp = session.get(
@@ -1729,10 +1792,8 @@ class OMLXAppDelegate(NSObject):
                     timeout=2,
                 )
                 if login_resp.status_code != 200:
-                    self._cached_stats = None
-                    self._cached_alltime_stats = None
-                    self._admin_session = None
-                    return
+                    _close(session)
+                    return None, None, None
 
                 stats_resp = session.get(
                     f"{base_url}/admin/api/stats",
@@ -1740,11 +1801,10 @@ class OMLXAppDelegate(NSObject):
                 )
 
             if stats_resp.status_code == 200:
-                self._cached_stats = stats_resp.json()
+                stats = stats_resp.json()
             else:
-                self._cached_stats = None
-                self._cached_alltime_stats = None
-                return
+                _close(session)
+                return None, None, None
 
             alltime_resp = session.get(
                 f"{base_url}/admin/api/stats",
@@ -1752,16 +1812,113 @@ class OMLXAppDelegate(NSObject):
                 timeout=2,
             )
             if alltime_resp.status_code == 200:
-                self._cached_alltime_stats = alltime_resp.json()
+                alltime = alltime_resp.json()
             else:
-                self._cached_alltime_stats = None
+                alltime = None
+
+            return stats, alltime, session
 
         except requests.RequestException:
-            self._cached_stats = None
-            self._cached_alltime_stats = None
-            self._admin_session = None
+            _close(session)
+            return None, None, None
 
     # --- Timer callback ---
+
+    def _start_stats_refresh(self):
+        """Queue a non-blocking stats refresh worker."""
+        # Snapshot everything the worker needs so it never reads self.
+        refresh_token = self._stats_refresh_token
+        refresh_session = self._admin_session
+        api_key = self.config.get_server_api_key()
+        base_url = f"http://127.0.0.1:{self.config.port}"
+
+        def _worker():
+            try:
+                stats, alltime_stats, session = OMLXAppDelegate._fetch_stats_snapshot(
+                    api_key, base_url, refresh_session
+                )
+                finished_at = time.time()
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "statsRefreshFinishedOnMain:",
+                    {
+                        "token": refresh_token,
+                        "finished_at": finished_at,
+                        "stats": stats,
+                        "alltime_stats": alltime_stats,
+                        "session": session,
+                    },
+                    False,
+                )
+            except Exception as e:
+                # requests failures are already handled in _fetch_stats; this is a
+                # hardening fallback so the in-flight guard never gets stuck.
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "statsRefreshFailedOnMain:",
+                    {"token": refresh_token, "error": str(e)},
+                    False,
+                )
+
+        threading.Thread(
+            target=_worker,
+            name="omlx-stats-refresh",
+            daemon=True,
+        ).start()
+
+    def statsRefreshFinishedOnMain_(self, payload):
+        """Main-thread completion for async stats refresh."""
+        if not isinstance(payload, dict):
+            logger.debug("Async stats refresh returned unexpected payload type")
+            self._stats_refresh_in_flight = False
+            self._update_menubar_icon()
+            return
+
+        token = payload.get("token")
+        finished_at = payload.get("finished_at")
+        stats = payload.get("stats")
+        alltime_stats = payload.get("alltime_stats")
+        session = payload.get("session")
+
+        if token != self._stats_refresh_token:
+            self._close_session(session)
+            return
+        self._stats_refresh_in_flight = False
+        if self.server_manager.status != ServerStatus.RUNNING:
+            self._close_session(session)
+            return
+
+        try:
+            self._last_stats_fetch = float(finished_at)
+        except (TypeError, ValueError):
+            self._last_stats_fetch = time.time()
+        self._cached_stats = stats
+        self._cached_alltime_stats = alltime_stats
+        # Adopt the refreshed session only after the generation token matches
+        # and the server is still in the running generation.
+        self._admin_session = session
+        if getattr(self, "_menu_is_open", False):
+            self._refresh_menu_in_place()
+        else:
+            self._build_menu()
+        self._update_menubar_icon()
+
+    def statsRefreshFailedOnMain_(self, payload):
+        """Main-thread failure path for async stats refresh."""
+        if not isinstance(payload, dict):
+            self._stats_refresh_in_flight = False
+            if payload:
+                logger.debug(f"Async stats refresh failed: {payload}")
+            self._update_menubar_icon()
+            return
+
+        token = payload.get("token")
+        error_message = payload.get("error")
+
+        if token != self._stats_refresh_token:
+            return
+        self._stats_refresh_in_flight = False
+        if error_message:
+            logger.debug(f"Async stats refresh failed: {error_message}")
+        self._update_menubar_icon()
 
     def healthCheck_(self, timer):
         """Periodic icon/menu update and stats refresh.
@@ -1770,37 +1927,58 @@ class OMLXAppDelegate(NSObject):
         ServerManager._health_check_loop in a background thread.
         This timer only refreshes the UI.
         """
-        prev_status = self.server_manager.status
+        current_status = self.server_manager.status
+        # Status callbacks may have updated this value already; this timer path
+        # acts as a fallback for transitions missed before the current tick.
+        previous_status = getattr(self, "_last_health_status", None)
 
-        if self.server_manager.status == ServerStatus.RUNNING:
-            # Refresh stats periodically — skip blocking HTTP when menu is open
+        if current_status == ServerStatus.RUNNING:
+            # Refresh stats periodically without replacing the live NSMenu.
             now = time.time()
-            if now - self._last_stats_fetch >= 5:
-                if self._menu_is_open:
-                    # Menu is tracking on main thread; avoid sync HTTP (up to 6s).
-                    # In-place refresh only; fetch will run after menu closes.
-                    self._refresh_menu_in_place()
-                else:
-                    self._fetch_stats()
-                    self._last_stats_fetch = now
-                    self._build_menu()
+            if (
+                self._stats_refresh_in_flight
+                and now - self._last_stats_refresh_started_at > 15
+            ):
+                logger.warning(
+                    "Stats refresh exceeded watchdog timeout; invalidating generation"
+                )
+                self._invalidate_stats_refresh_generation()
+            if (
+                now - self._last_stats_refresh_started_at >= 5
+                and not self._stats_refresh_in_flight
+            ):
+                self._stats_refresh_in_flight = True
+                self._last_stats_refresh_started_at = now
+                try:
+                    self._start_stats_refresh()
+                except Exception:
+                    self._stats_refresh_in_flight = False
+            elif getattr(self, "_menu_is_open", False):
+                self._refresh_menu_in_place()
 
-        elif self.server_manager.status in (
+        elif current_status in (
             ServerStatus.ERROR,
             ServerStatus.UNRESPONSIVE,
+            ServerStatus.STARTING,
+            ServerStatus.STOPPING,
+            ServerStatus.STOPPED,
         ):
-            self._cached_stats = None
-            self._cached_alltime_stats = None
+            if previous_status == ServerStatus.RUNNING:
+                # Fallback invalidation in case the status callback was not
+                # observed before this timer sample.
+                self._invalidate_stats_refresh_generation()
+            else:
+                self._cached_stats = None
+                self._cached_alltime_stats = None
+                self._stats_refresh_in_flight = False
 
         # Update icon/menu if status changed
-        if self.server_manager.status != prev_status:
-            if self._menu_is_open:
-                self._refresh_menu_in_place()
-            else:
-                self._update_status_display()
+        if previous_status is not None and current_status != previous_status:
+            self._update_status_display()
 
         # Always refresh icon in case theme changed
         self._update_menubar_icon()
+        self._last_health_status = current_status
 
     # --- Menu actions ---
 
@@ -1833,6 +2011,7 @@ class OMLXAppDelegate(NSObject):
                 if conflict.pid:
                     self.server_manager._kill_external_server(conflict.pid)
                     import time
+
                     time.sleep(0.5)
                 result = self.server_manager.start()
                 if isinstance(result, PortConflict):
@@ -1870,15 +2049,13 @@ class OMLXAppDelegate(NSObject):
     def stopServer_(self, sender):
         """Stop the server."""
         self.server_manager.stop()
-        self._cached_stats = None
-        self._cached_alltime_stats = None
-        self._admin_session = None
+        self._invalidate_stats_refresh_generation()
         self._update_status_display()
 
     @objc.IBAction
     def forceRestart_(self, sender):
         """Force restart the server (kill + start fresh)."""
-        self._admin_session = None
+        self._invalidate_stats_refresh_generation()
         result = self.server_manager.force_restart()
         if isinstance(result, PortConflict):
             self._handle_port_conflict(result)
