@@ -9,6 +9,7 @@ using mock AsyncIterator without loading actual models.
 import json
 import pytest
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -173,6 +174,14 @@ class MockEnginePool:
 
     def get_status(self) -> Dict[str, Any]:
         return {"models": self._models}
+
+    def get_entry(self, model_id: str):
+        if model_id in self.get_model_ids():
+            return SimpleNamespace(
+                config_model_type="",
+                preserve_thinking_default=None,
+            )
+        return None
 
     async def get_engine(self, model_id: str):
         return self._engine
